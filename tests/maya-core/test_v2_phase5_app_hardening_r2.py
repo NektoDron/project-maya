@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from maya_app import cli, config_store, launch, paths, pricing, registry, resources, runtime_parity
+from maya_app import __version__, cli, config_store, launch, paths, pricing, registry, resources, runtime_parity
 from maya_app.chat.dialects import NemoChonkDialect, get_dialect
 from maya_app.install import bootstrap, crypto, downloader, manager, release_index, repo_identity
 from maya_app.serve import engine_process, http_server, models_control, supervisor, web_api
@@ -602,7 +602,7 @@ class TestP0SecurityAndP1RuntimeServer(unittest.TestCase):
                     set(hdoc.keys()),
                     {"service", "version", "status", "running", "ui_ready", "loaded", "model_loaded", "mcp_tools"},
                 )
-                self.assertEqual(hdoc["version"], "2.0.1")
+                self.assertEqual(hdoc["version"], (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip())
                 self.assertIsInstance(hdoc["mcp_tools"], bool)
                 self.assertNotIn("HEALTH_SECRET", raw.decode("utf-8"))
 
@@ -984,7 +984,7 @@ class TestP1TokenizersDialectsPricingResourcesAndP2(unittest.TestCase):
 
         # P2-02: Single canonical version across VERSION, pyproject.toml, maya_app, and MayaEngine.iss
         canon_ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(canon_ver, "2.0.1")
+        self.assertEqual(canon_ver, __version__)
         self.assertIn(f'version = "{canon_ver}"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertIn(f'#define MyAppVersion "{canon_ver}"', (REPO_ROOT / "packaging" / "windows" / "MayaEngine.iss").read_text(encoding="utf-8"))
 
