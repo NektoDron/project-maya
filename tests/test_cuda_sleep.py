@@ -317,6 +317,7 @@ class HttpTests(unittest.TestCase):
         try:
             conn.request(method, path, body=body, headers=h)
             res = conn.getresponse()
+            self.response_headers = dict(res.getheaders())
             return res.status, json.loads(res.read())
         finally: conn.close()
     def test_sleep_wake_status_health_and_busy_load(self):
@@ -331,6 +332,43 @@ class HttpTests(unittest.TestCase):
         for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/api/count", "/tokenize"):
             self.assertEqual(self.request(path=path, body=b"{}")[0], 409)
         self.assertEqual(self.request(path="/wake")[0], 200)
+    def test_health_preserves_reload_and_sleep_readiness(self):
+        code, health = self.request("GET", "/health")
+        self.assertEqual(code, 200)
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(self.request()[0], 200)
+        code, health = self.request("GET", "/health")
+        self.assertEqual(code, 503)
+        self.assertEqual(health["status"], "sleeping")
+        with mock.patch.object(self.srv, "get_reload_state", return_value={"state": "running"}):
+            code, health = self.request("GET", "/health")
+            self.assertEqual(code, 503)
+            self.assertEqual(health["status"], "reloading")
+            self.assertFalse(health["model_loaded"])
+        self.assertEqual(self.request(path="/wake")[0], 200)
+        self.assertEqual(self.request("GET", "/health")[0], 200)
+
+    def test_browser_control_scope_csrf_and_optional_auth(self):
+        origin = f"http://127.0.0.1:{self.srv.server_port}"
+        for path in ("/sleep", "/wake", "/sleep/status"):
+            method = "GET" if path.endswith("status") else "POST"
+            for scope in ("inference", "control"):
+                token, csrf, _, _ = self.srv.session_manager.issue(scope=scope)
+                headers = {"Origin": origin, "X-Maya-Session": token}
+                self.assertIn(self.request(method, path, headers)[0], (401, 403))
+                headers["X-Maya-CSRF"] = csrf
+                code = self.request(method, path, headers)[0]
+                self.assertEqual(code, 200 if scope == "control" else 403)
+        self.assertEqual(self.request(path="/wake")[0], 200)
+        self.srv.config.api_key = None
+        self.srv.config.control_api_key = None
+        self.assertEqual(self.request(headers={"X-Maya-Control-Key": ""})[0], 403)
+        token, csrf, _, _ = self.srv.session_manager.issue(scope="control")
+        headers = {"Origin": origin, "X-Maya-Session": token, "X-Maya-CSRF": csrf,
+                   "X-Maya-Control-Key": ""}
+        self.assertEqual(self.request(headers=headers)[0], 200)
+        self.assertEqual(self.request(path="/wake", headers=headers)[0], 200)
+
     def test_auth_origin_host_and_no_inference_key_escalation(self):
         for path in ("/sleep", "/wake", "/sleep/status"):
             method = "GET" if path.endswith("status") else "POST"
@@ -347,6 +385,9 @@ class HttpTests(unittest.TestCase):
         self.driver.fail = "restore"
         code, out = self.request(path="/wake")
         self.assertEqual(code, 503); self.assertEqual(out["sleep"]["state"], "checkpointed")
+        self.assertEqual(out["error"]["code"], "engine_unavailable")
+        self.assertEqual(out["error"]["reason"], "engine_unavailable")
+        self.assertEqual(self.response_headers["X-Maya-Error-Reason"], "engine_unavailable")
         self.driver.fail = None
         self.assertEqual(self.request(path="/wake")[0], 200)
     def test_disabled_default_and_body_validation(self):

@@ -45,7 +45,8 @@ external checkpoint tools must not manipulate this child concurrently.
 
 ## Failure and recovery
 
-Driver failures return 503 with a status snapshot. An unsuccessful checkpoint
+Driver failures return 503 with a status snapshot, classified `error.code` /
+`error.reason`, and the matching `X-Maya-Error-Reason` header. An unsuccessful checkpoint
 that leaves CUDA locked attempts to unlock it. If the driver confirms RUNNING,
 admission reopens. A retained CHECKPOINTED state, failed unlock, failed process
 state or unreadable state keeps admission closed (`phase:"sleep_error"`).

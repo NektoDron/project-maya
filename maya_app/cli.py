@@ -1245,7 +1245,7 @@ def _current_app_version() -> str:
     """Return authoritative maya_app.__version__ dynamically."""
     from . import __version__ as _app_ver
 
-    return str(_app_ver or "2.0.3").strip() or "2.0.3"
+    return str(_app_ver or "2.0.4").strip() or "2.0.4"
 
 
 _DRAFTER_MODE_ONLY_TOKENS = frozenset({"on", "off", "none", "auto", "true", "false", "builtin"})
@@ -2155,6 +2155,12 @@ def create_unified_runtime_server(
         if validated_family and not eff_opts.get("model"):
             eff_opts["model"] = validated_family
 
+    eff_tokenizer_path: Optional[UnionPath] = tokenizer_path
+    if eff_tokenizer_path is None:
+        raw_cfg_tok = eff_opts.get("tokenizer") or eff_opts.get("tokenizer_path")
+        if isinstance(raw_cfg_tok, str) and raw_cfg_tok.strip():
+            eff_tokenizer_path = raw_cfg_tok.strip()
+
     eff_require_existing_companions = (
         bool(active_config_file or active_config_doc)
         if require_existing_companions is None
@@ -2170,7 +2176,7 @@ def create_unified_runtime_server(
         auto_restart=bool(auto_restart),
         max_restarts=max(0, int(max_restarts)),
         dialect=explicit_dialect,
-        tokenizer_path=str(tokenizer_path) if tokenizer_path is not None else None,
+        tokenizer_path=str(eff_tokenizer_path) if eff_tokenizer_path is not None else None,
         require_existing_companions=eff_require_existing_companions,
     )
     engine = create_engine_from_launch_spec(base_launch_spec)
@@ -2191,7 +2197,7 @@ def create_unified_runtime_server(
         if has_model:
             tokenizer = _load_tokenizer_for_model(
                 model_path,
-                tokenizer_path=tokenizer_path,
+                tokenizer_path=eff_tokenizer_path,
                 eos_ids=eos_ids,
                 env=env,
             )
@@ -2271,7 +2277,7 @@ def create_unified_runtime_server(
                         if target_cfg_ctx is not None:
                             break
             eff_ctx = _resolve_effective_context(
-                eff_explicit_cli_ctx,
+                http_srv._explicit_cli_context,
                 http_srv._context_override,
                 target_cfg_ctx,
             )
@@ -2319,7 +2325,14 @@ def create_unified_runtime_server(
                 and spec.model_id == base_launch_spec.model_id
                 and spec.config_file == initial_spec.config_file
             )
-            eff_tok_path = base_launch_spec.tokenizer_path if is_initial else None
+            spec_cfg_tok: Optional[str] = None
+            if isinstance(spec.config, Mapping):
+                spec_settings = spec.config.get("settings")
+                if isinstance(spec_settings, Mapping):
+                    raw_st = spec_settings.get("tokenizer") or spec_settings.get("tokenizer_path")
+                    if isinstance(raw_st, str) and raw_st.strip():
+                        spec_cfg_tok = raw_st.strip()
+            eff_tok_path = (base_launch_spec.tokenizer_path or spec_cfg_tok) if is_initial else spec_cfg_tok
             eff_dialect_name = base_launch_spec.dialect if is_initial else None
             parsed_eos = _parse_eos_from_info(hs_info) or (initial_eos_ids if is_initial else [])
             new_tok = _load_tokenizer_for_model(
@@ -2511,28 +2524,73 @@ def _load_tokenizer_for_model(
     ``MAYA_TEST_SIMPLE_TOKENIZER=1``).
     """
     candidates: List[Path] = []
-    if tokenizer_path is not None:
-        candidates.append(Path(tokenizer_path))
+    seen_candidates: set[str] = set()
+
+    def _add_candidate(p: Path) -> None:
+        try:
+            key = str(p.resolve())
+        except OSError:
+            key = str(p)
+        if key not in seen_candidates:
+            seen_candidates.add(key)
+            candidates.append(p)
+
+    explicit_tok_err: Optional[str] = None
+    explicit_tok_candidates: List[Path] = []
+    if tokenizer_path is not None and str(tokenizer_path).strip():
+        tp = Path(tokenizer_path).expanduser()
+        if tp.is_dir():
+            tok_json = tp / "tokenizer.json"
+            if tok_json.is_file():
+                explicit_tok_candidates.append(tok_json)
+            else:
+                explicit_tok_candidates.append(tp)
+            for pat in ("*.gguf", "*.gguf_file"):
+                for gguf in sorted(tp.glob(pat)):
+                    if gguf.is_file():
+                        explicit_tok_candidates.append(gguf)
+        elif tp.is_file():
+            explicit_tok_candidates.append(tp)
+        else:
+            explicit_tok_err = f"explicit --tokenizer path not found: {tp}"
+        for cand_tp in explicit_tok_candidates:
+            _add_candidate(cand_tp)
+
     if model_path is not None:
         mp = Path(model_path)
         if mp.is_file():
-            candidates.append(mp)
+            _add_candidate(mp)
             for sib in ("tokenizer.json", "tokenizer_config.json"):
                 cand = mp.parent / sib
                 if cand.is_file():
-                    candidates.append(cand)
+                    _add_candidate(cand)
+            shard_m = re.match(r"^(.*)-\d{5}-of-\d{5}(\.gguf(?:_file)?)$", mp.name, re.IGNORECASE)
+            same_prefix_sibs: List[Path] = []
+            other_sibs: List[Path] = []
+            for pat in ("*.gguf", "*.gguf_file"):
+                for gguf in sorted(mp.parent.glob(pat)):
+                    if not gguf.is_file():
+                        continue
+                    if shard_m and gguf.name.lower().startswith(shard_m.group(1).lower() + "-"):
+                        same_prefix_sibs.append(gguf)
+                    else:
+                        other_sibs.append(gguf)
+            for gguf in (*same_prefix_sibs, *other_sibs):
+                _add_candidate(gguf)
         elif mp.is_dir():
             for sib in ("tokenizer.json", "tokenizer_config.json"):
                 cand = mp / sib
                 if cand.is_file():
-                    candidates.append(cand)
-            for gguf in sorted(mp.glob("*.gguf")):
-                if gguf.is_file():
-                    candidates.append(gguf)
+                    _add_candidate(cand)
+            for pat in ("*.gguf", "*.gguf_file"):
+                for gguf in sorted(mp.glob(pat)):
+                    if gguf.is_file():
+                        _add_candidate(gguf)
 
+    explicit_set = set(explicit_tok_candidates)
     last_err: Optional[Exception] = None
     for cand in candidates:
-        if not cand.is_file():
+        if not (cand.is_file() or cand.is_dir()):
             continue
         try:
             loaded = tok.load_tokenizer(cand)
@@ -2540,6 +2598,8 @@ def _load_tokenizer_for_model(
                 return serve.TokAdapter(loaded, eos_ids=eos_ids)
         except Exception as exc:
             last_err = exc
+            if cand in explicit_set and explicit_tok_err is None:
+                explicit_tok_err = f"explicit --tokenizer {tokenizer_path!r} failed: {exc}"
             continue
 
     active_env = os.environ if env is None else env
@@ -2547,10 +2607,15 @@ def _load_tokenizer_for_model(
     if test_fallback:
         return serve.SimpleTokenizer(eos_ids=eos_ids or (2,))
 
-    detail = f" ({last_err})" if last_err is not None else ""
+    diag_parts: List[str] = []
+    if explicit_tok_err:
+        diag_parts.append(explicit_tok_err)
+    elif last_err is not None:
+        diag_parts.append(str(last_err))
+    detail = f" ({'; '.join(diag_parts)})" if diag_parts else ""
     raise RuntimeError(
         f"failed to load a real tokenizer for model_path={model_path!r} "
-        f"(pass --tokenizer <tokenizer.json|model.gguf>){detail}"
+        f"(pass --tokenizer <tokenizer.json|dir|model.gguf>){detail}"
     )
 
 
@@ -3297,6 +3362,8 @@ def _add_setup_options(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--ablation", choices=("on", "off"), dest="ablate_default",
                     help="Default refusal ablation for a configured direction")
     ap.add_argument("--ablate", metavar="FILE", help="Local refusal direction file")
+    ap.add_argument("--tokenizer", metavar="PATH", default=None,
+                    help="External tokenizer.json, tokenizer folder, or GGUF with tokenizer metadata")
 
 
 def setup_help() -> str:
@@ -3333,6 +3400,13 @@ def _setup_preferences(ns: argparse.Namespace, paths: maya_paths.MayaPaths) -> m
         if not direction.is_file():
             raise ValueError("--ablate requires a local direction file")
         ns.ablate = str(direction.resolve())
+    if getattr(ns, "tokenizer", None) is not None:
+        if not str(ns.tokenizer).strip():
+            raise ValueError("--tokenizer requires a tokenizer file or folder")
+        tok_p = Path(ns.tokenizer).expanduser()
+        if not tok_p.exists():
+            raise ValueError(f"--tokenizer requires an existing tokenizer file or folder: {tok_p}")
+        ns.tokenizer = str(tok_p.resolve())
     ns.model_settings = {}
     for key in ("kv", "parallel", "vram_reserve_mib", "ram_gb", "ablate", "ablate_default"):
         value = getattr(ns, key)
@@ -3456,6 +3530,7 @@ def _cmd_setup(
                     "open_browser": not ns.no_browser,
                     "model_id": ns.model_id,
                     "quant_id": ns.quant_id,
+                    "tokenizer": str(ns.tokenizer) if ns.tokenizer else None,
                     "backend": ("cpu" if ns.cpu else req_backend),
                     "packs": list(ns.pack or ()),
                     "modules": list(ns.module or ()),
@@ -3485,10 +3560,12 @@ def _cmd_setup(
         production=not ns.allow_dry_run_index, allow_loopback_urls=bool(ns.allow_loopback or ns.allow_dry_run_index),
         probe_binary=not ns.no_probe, context_tokens=ns.context_tokens, download_weights=ns.download_model,
         gpus=ns.gpus, model_settings=ns.model_settings,
+        tokenizer_path=Path(ns.tokenizer) if ns.tokenizer else None,
     )
     if interactive:
         return tui_setup.run_setup(b_opts, plain=ns.plain, launch_options={
             "host": ns.host, "port": ns.port, "open_browser": not ns.no_browser, "api_key": ns.api_key,
+            **({"tokenizer_path": ns.tokenizer} if ns.tokenizer else {}),
         })
 
     if ns.from_zip and (ns.model_dir or ns.model_id or ns.quant_id or ns.backend or ns.cpu):
@@ -3571,7 +3648,7 @@ def _cmd_setup(
             or ns.quant_id
             or ns.backend
             or ns.cpu
-            or ns.gpus or ns.model_settings or ns.context_tokens or ns.download_model
+            or ns.gpus or ns.model_settings or ns.context_tokens or ns.download_model or ns.tokenizer
             or mgr_check.get_active_release() is not None
         ):
             bres = install.bootstrap.BootstrapRunner().run(b_opts)
@@ -3680,7 +3757,7 @@ def main(
         if len(raw_argv) != 1:
             print("maya_app: error: --version takes no additional arguments", file=sys.stderr)
             return 2
-        print("MayaEngine 2.0.3")
+        print("MayaEngine 2.0.4")
         return 0
     if not raw_argv and bench_export_dest is None:
         # Unified empty-invocation behavior across maya.sh, START-MAYA.bat, __main__.py, cli.py, and launch.py (P0-01).
@@ -3826,7 +3903,7 @@ def main(
                        "--kv", "--vram-reserve-mib", "--ram-gb", "--ablation", "--ablate"}
         flags = {arg.partition("=")[0] for arg in options if arg.startswith("--")}
         if (flags & launch_keys and not explicit_core_bin and not allow_dev_binary
-                and flags <= launch_keys | {"--model", "--quant", "--backend", "--cpu", "--api-key", "--model-dir"}):
+                and flags <= launch_keys | {"--model", "--quant", "--backend", "--cpu", "--api-key", "--model-dir", "--tokenizer"}):
             from . import launch as _launch
 
             return _launch.main(["launch", *raw_argv], paths=resolved_paths)
