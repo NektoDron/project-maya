@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Spec: docs/maya-core/spec/test-runner.md
 """Adversarial R2 verification suite closing ALL Round 2 independent re-audit findings
 (12 P0, 10 P1, 3 P2, plus app-side halves of P0-03, P0-04, and P1-08).
 """
@@ -36,7 +37,18 @@ from maya_app.serve import engine_process, http_server, models_control, supervis
 from maya_app.tok import gguf_loader
 from maya_app.tok.bpe import ByteLevelBPETokenizer, SentencePieceBPETokenizer
 from maya_app.tok.unigram import UnigramTokenizer
-from tools import agent_bench, check_legacy_retirement, maya_core_cutover, maya_core_release_pack
+
+if __package__:
+    from . import test_v2_phase5_app_hardening_r9 as _r9
+else:
+    _THIS_DIR = str(Path(__file__).resolve().parent)
+    if _THIS_DIR not in sys.path:
+        sys.path.insert(0, _THIS_DIR)
+    import test_v2_phase5_app_hardening_r9 as _r9
+
+check_legacy_retirement = _r9.check_legacy_retirement
+maya_core_cutover = _r9.maya_core_cutover
+maya_core_release_pack = _r9.maya_core_release_pack
 
 
 def _make_minimal_gguf(arch: str = "qwen4moe") -> bytes:
@@ -1092,7 +1104,17 @@ class TestP1TokenizersDialectsPricingResourcesAndP2(unittest.TestCase):
             {"kind": "turn", "t_send": 1.2, "t_first": None, "t_done": 1.5, "outcome": "failed", "error": "http 500"},
             {"kind": "turn", "t_send": 2.0, "t_first": None, "t_done": None, "outcome": "incomplete", "error": "drain timeout"},
         ]
-        s = agent_bench.summarize(reqs, warmup=0.0, duration=5.0, drain_duration=1.25)
+        # Exercise the external tool in a separate interpreter, as in the phase 5 suite.
+        code = (
+            "import json, sys; from tools import agent_bench; "
+            "print(json.dumps(agent_bench.summarize(json.load(sys.stdin), "
+            "warmup=0.0, duration=5.0, drain_duration=1.25)))"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code], cwd=REPO_ROOT, input=json.dumps(reqs),
+            capture_output=True, text=True, check=True,
+        )
+        s = json.loads(result.stdout)
         self.assertEqual(s["drain_duration"], 1.25)
         self.assertTrue(s["full_run"]["reconciled"])
         self.assertTrue(s["measured_window"]["reconciled"])
